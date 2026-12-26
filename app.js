@@ -30,6 +30,7 @@
 
   const INK = '#15151a';
   const INK_OVERLAY = '#ff2d55';
+  const INK_NOTE = '#0a84ff';
 
   // ============================================================
   // 小物
@@ -312,6 +313,56 @@
       ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
     }
   }
+  const r2 = v => Math.round(v * 100) / 100;
+  const packStrokes = list => list.map(s => ({ size: r2(s.size), erase: !!s.erase, pts: s.pts.map(p => [r2(p[0]), r2(p[1]), r2(p[2])]) }));
+
+  // 1枚のレイヤーに描く線の束（ペン・消しゴム・戻す・やり直す・全部消す）
+  function createInk(view, layer, color, base, o) {
+    const strokes = (o.initial || []).slice();   // {pts,size,erase} または {clear:true}
+    const redo = [];
+    let cur = null;
+    const visible = () => {
+      let from = 0;
+      for (let i = strokes.length - 1; i >= 0; i--) if (strokes[i].clear) { from = i + 1; break; }
+      return strokes.slice(from);
+    };
+    const changed = () => { if (o.onChange) o.onChange(); };
+    return {
+      visible,
+      canUndo: () => strokes.length > 0,
+      canRedo: () => redo.length > 0,
+      render() {
+        const c = view.ctxs[layer];
+        view.clear(c); view.setTransform(c);
+        for (const s of visible()) drawStroke(c, s, color, 0);
+      },
+      undo() { if (strokes.length) { redo.push(strokes.pop()); changed(); view.invalidate(); } },
+      redo() { if (redo.length) { strokes.push(redo.pop()); changed(); view.invalidate(); } },
+      clear() { if (visible().length) { strokes.push({ clear: true }); redo.length = 0; changed(); view.invalidate(); } },
+      tool: {
+        down(p) {
+          const erase = o.mode() === 'erase';
+          cur = { pts: [[p.x, p.y, p.p]], size: erase ? base * o.eraseV() * 2.2 : base * o.penV() * 0.55, erase };
+          strokes.push(cur); redo.length = 0;
+          const c = view.ctxs[layer]; view.setTransform(c); drawStroke(c, cur, color, 0);
+          changed();
+        },
+        move(ps) {
+          if (!cur) return;
+          const from = cur.pts.length;
+          for (const p of ps) {
+            const l = cur.pts[cur.pts.length - 1];
+            if (Math.hypot(p.x - l[0], p.y - l[1]) * view.scale < 0.6) continue;
+            cur.pts.push([p.x, p.y, p.p]);
+          }
+          if (cur.pts.length > from) { const c = view.ctxs[layer]; view.setTransform(c); drawStroke(c, cur, color, from); }
+        },
+        up() { cur = null; changed(); },
+        cancel() { if (cur) { strokes.pop(); cur = null; changed(); view.invalidate(); } },
+      },
+    };
+  }
+
   function renderInk(strokes, crop, k, color) {
     const c = mkCanvas(Math.max(1, Math.round(crop.w * k)), Math.max(1, Math.round(crop.h * k)));
     const ctx = c.getContext('2d');
@@ -778,13 +829,15 @@
   // ============================================================
   // 練習
   // ============================================================
-  async function practiceScreen(subjId, stage) {
+  // forceHidden を渡すと、隠すパーツをその指定どおりにする（同じお題のやり直し・逆の目）
+  async function practiceScreen(subjId, stage, forceHidden) {
     const subj = await DB.get('subjects', subjId);
     if (!subj || !stageOK(subj, stage)) return go(homeScreen);
     busy(true);
     let img, masked;
     const crop = subj.crop;
-    const hidden = pickHidden(subj, stage);
+    const forced = (forceHidden || []).filter(k => subj.regions[k]);
+    const hidden = forced.length ? forced : pickHidden(subj, stage);
     const polys = {};
     hidden.forEach(k => { polys[k] = subj.regions[k]; });
     try {
@@ -793,17 +846,8 @@
     } finally { busy(false); }
 
     const base = Math.max(crop.w, crop.h) / 260;
-    const strokes = [];   // {pts,size,erase} または {clear:true}
-    const redo = [];
     let mode = 'pen';
     let penV = Settings.get('penSize', 4), eraseV = Settings.get('eraseSize', 5);
-    let cur = null;
-
-    const visible = () => {
-      let from = 0;
-      for (let i = strokes.length - 1; i >= 0; i--) if (strokes[i].clear) { from = i + 1; break; }
-      return strokes.slice(from);
-    };
 
     const host = h('div', { class: 'host' });
     const view = new View(host, 2);
@@ -811,41 +855,22 @@
     view.setWorld(crop);
     onLeave(() => view.destroy());
 
+    const ink = createInk(view, 1, INK, base, { mode: () => mode, penV: () => penV, eraseV: () => eraseV, onChange: () => refresh() });
+    const visible = ink.visible;
+    view.tool = ink.tool;
     view.onRender = () => {
-      const [c0, c1] = view.ctxs;
+      const c0 = view.ctxs[0];
       view.clear(c0); view.setTransform(c0);
       c0.imageSmoothingQuality = 'high';
       c0.drawImage(masked, crop.x, crop.y, crop.w, crop.h);
-      view.clear(c1); view.setTransform(c1);
-      for (const s of visible()) drawStroke(c1, s, INK, 0);
-    };
-    view.tool = {
-      down(p) {
-        const erase = mode === 'erase';
-        cur = { pts: [[p.x, p.y, p.p]], size: erase ? base * eraseV * 2.2 : base * penV * 0.55, erase };
-        strokes.push(cur); redo.length = 0;
-        const ctx = view.ctxs[1]; view.setTransform(ctx); drawStroke(ctx, cur, INK, 0);
-        refresh();
-      },
-      move(ps) {
-        if (!cur) return;
-        const from = cur.pts.length;
-        for (const p of ps) {
-          const l = cur.pts[cur.pts.length - 1];
-          if (Math.hypot(p.x - l[0], p.y - l[1]) * view.scale < 0.6) continue;
-          cur.pts.push([p.x, p.y, p.p]);
-        }
-        if (cur.pts.length > from) { const ctx = view.ctxs[1]; view.setTransform(ctx); drawStroke(ctx, cur, INK, from); }
-      },
-      up() { cur = null; },
-      cancel() { if (cur) { strokes.pop(); cur = null; refresh(); view.invalidate(); } },
+      ink.render();
     };
 
-    const undoBtn = h('button', { class: 'btn', onclick: () => { if (strokes.length) { redo.push(strokes.pop()); refresh(); view.invalidate(); } } }, '↶ 戻す');
-    const redoBtn = h('button', { class: 'btn', onclick: () => { if (redo.length) { strokes.push(redo.pop()); refresh(); view.invalidate(); } } }, '↷ やり直す');
-    const clearBtn = h('button', { class: 'btn', onclick: () => { if (visible().length) { strokes.push({ clear: true }); redo.length = 0; refresh(); view.invalidate(); } } }, '全部消す');
+    const undoBtn = h('button', { class: 'btn', onclick: ink.undo }, '↶ 戻す');
+    const redoBtn = h('button', { class: 'btn', onclick: ink.redo }, '↷ やり直す');
+    const clearBtn = h('button', { class: 'btn', onclick: ink.clear }, '全部消す');
     function refresh() {
-      undoBtn.disabled = !strokes.length; redoBtn.disabled = !redo.length; clearBtn.disabled = !visible().length;
+      undoBtn.disabled = !ink.canUndo(); redoBtn.disabled = !ink.canRedo(); clearBtn.disabled = !visible().length;
     }
     const size = h('input', { type: 'range', min: '1', max: '10', step: '1', value: String(penV) });
     size.addEventListener('input', () => {
@@ -868,7 +893,7 @@
       busy(true);
       let att;
       try {
-        const saved = vs.map(s => ({ size: Math.round(s.size * 100) / 100, erase: s.erase, pts: s.pts.map(p => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100, Math.round(p[2] * 100) / 100]) }));
+        const saved = packStrokes(vs);
         const k = Math.min(1, 480 / Math.max(crop.w, crop.h));
         const t = thumbOf(masked, 0, 0, masked.width, masked.height, 480);
         t.getContext('2d').drawImage(renderInk(saved, crop, k, INK), 0, 0, t.width, t.height);
@@ -914,10 +939,30 @@
       masked = buildMasked(img, crop, Object.values(att.polys));
     } finally { busy(false); }
 
-    const host = h('div', { class: 'host', style: 'cursor:grab' });
-    const view = new View(host, 3);
+    const subj = await DB.get('subjects', att.subjectId);
+    const host = h('div', { class: 'host' });
+    const view = new View(host, 4);
+    view.fingerDraw = () => Settings.get('fingerDraw', false);
     view.setWorld(crop);
     onLeave(() => view.destroy());
+
+    // 書き込み（自分の絵とは別のレイヤー。答えを見ながら描き直しやメモができる）
+    let noteMode = 'pen';
+    let penV = Settings.get('penSize', 4), eraseV = Settings.get('eraseSize', 5);
+    let noteTimer = 0, noteDirty = false;
+    const flushNotes = () => {
+      clearTimeout(noteTimer);
+      if (!noteDirty) return;
+      noteDirty = false;
+      att.notes = packStrokes(notes.visible());
+      DB.put('attempts', att).catch(e => { console.error(e); toast('書き込みの保存に失敗しました'); });
+    };
+    const notes = createInk(view, 3, INK_NOTE, Math.max(crop.w, crop.h) / 260, {
+      initial: att.notes || [], mode: () => noteMode, penV: () => penV, eraseV: () => eraseV,
+      onChange: () => { noteDirty = true; clearTimeout(noteTimer); noteTimer = setTimeout(flushNotes, 500); refreshNotes(); },
+    });
+    view.tool = notes.tool;
+    onLeave(flushNotes);
 
     let mode = 'mine';          // mine | over | orig
     let inkColor = INK, inkAlpha = 0.85;
@@ -935,7 +980,28 @@
       c1.drawImage(masked, crop.x, crop.y, crop.w, crop.h);
       view.clear(c2); view.setTransform(c2);
       for (const s of att.strokes) drawStroke(c2, s, inkColor, 0);
+      notes.render();
     };
+    const nUndo = h('button', { class: 'btn', onclick: notes.undo }, '↶ 戻す');
+    const nRedo = h('button', { class: 'btn', onclick: notes.redo }, '↷ やり直す');
+    const nClear = h('button', { class: 'btn', onclick: notes.clear }, '書き込みを全部消す');
+    function refreshNotes() {
+      nUndo.disabled = !notes.canUndo(); nRedo.disabled = !notes.canRedo(); nClear.disabled = !notes.visible().length;
+    }
+    const nSize = h('input', { type: 'range', min: '1', max: '10', step: '1', value: String(penV) });
+    nSize.addEventListener('input', () => {
+      if (noteMode === 'erase') { eraseV = +nSize.value; Settings.set('eraseSize', eraseV); }
+      else { penV = +nSize.value; Settings.set('penSize', penV); }
+    });
+    const nModeSeg = seg([['pen', 'ペン'], ['erase', '消しゴム']], noteMode, v => { noteMode = v; nSize.value = String(v === 'erase' ? eraseV : penV); });
+    const nShow = h('button', { class: 'btn on', onclick: () => {
+      const on = !nShow.classList.contains('on');
+      nShow.classList.toggle('on', on); view.layers[3].style.opacity = on ? '1' : '0';
+    } }, '書き込みを表示');
+    const fingerBtn = h('button', { class: 'btn' + (Settings.get('fingerDraw', false) ? ' on' : ''), onclick: () => {
+      const v = !Settings.get('fingerDraw', false); Settings.set('fingerDraw', v); fingerBtn.classList.toggle('on', v);
+    } }, '指で描く');
+    refreshNotes();
     function apply(m) {
       const showMine = m === 'mine';
       view.layers[1].style.opacity = showMine ? '1' : '0';
@@ -983,8 +1049,15 @@
       if (!pool.length) { toast('練習できるお題がありません'); return; }
       go(practiceScreen, pool[Math.floor(Math.random() * pool.length)].id, att.stage);
     };
+    // 段階1のときだけ、いま隠していたのと反対側の目で練習する選択肢を出す
+    let otherEye = null;
+    if (att.stage === 1 && att.hidden.length === 1) {
+      const o = att.hidden[0] === 'eyeL' ? 'eyeR' : 'eyeL';
+      if (subj && subj.regions && subj.regions[o]) otherEye = o;
+    }
     const remove = async () => {
       if (!confirm('この記録を削除します。よろしいですか？')) return;
+      noteDirty = false; clearTimeout(noteTimer);
       await DB.del('attempts', att.id);
       go(detailScreen, att.subjectId);
     };
@@ -996,11 +1069,20 @@
         modeSeg, blinkBtn, alphaWrap, flipBtn,
         h('div', { class: 'spacer' }),
         h('span', { class: 'hint' }, STAGES[att.stage].name + '・' + fmtDate(att.createdAt))),
+      h('div', { class: 'bar' },
+        h('span', { class: 'hint' }, '書き込み（青）'),
+        nModeSeg,
+        h('label', { class: 'rangewrap' }, '太さ', nSize),
+        h('div', { class: 'sep' }),
+        nUndo, nRedo, nClear,
+        h('div', { class: 'sep' }),
+        nShow, fingerBtn),
       host, tagPanel,
       h('div', { class: 'bar bottom' },
         !fresh && h('button', { class: 'btn danger', onclick: remove }, 'この記録を削除'),
         h('div', { class: 'spacer' }),
-        h('button', { class: 'btn', onclick: () => go(practiceScreen, att.subjectId, att.stage) }, '同じお題をもう一度'),
+        h('button', { class: 'btn', onclick: () => go(practiceScreen, att.subjectId, att.stage, att.hidden) }, '同じお題をもう一度'),
+        otherEye && h('button', { class: 'btn', onclick: () => go(practiceScreen, att.subjectId, 1, [otherEye]) }, '逆の目で練習'),
         h('button', { class: 'btn primary', onclick: next }, '次のお題 →')));
   }
 
